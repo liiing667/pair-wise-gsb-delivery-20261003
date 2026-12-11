@@ -21,6 +21,11 @@ module HTTParty
       @parsed_block = parsed_block
       @headers      = Headers.new(response.to_hash)
 
+      # A cached 304 reuse passes the object parsed by the original request.
+      # Memoizing it keeps later reads from invoking the current request's
+      # parser on a body it never negotiated a format for.
+      @parsed_response = options[:parsed_response] if options.key?(:parsed_response)
+
       if request.options[:logger]
         logger = ::HTTParty::Logger.build(
           request.options[:logger],

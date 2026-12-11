@@ -30,4 +30,23 @@ RSpec.describe HTTParty::Response, 'falsey parsed values' do
     expect(response.parsed_response).to be_nil
     expect(calls).to eq(2)
   end
+
+  it 'uses a pre-parsed object without invoking the parse block' do
+    calls = 0
+    raw = Net::HTTPOK.new('1.1', '200', 'OK')
+    allow(raw).to receive(:body).and_return('{"old":true}')
+    request = HTTParty::Request.new(Net::HTTP::Get, '/')
+    parsed = { 'old' => true }
+    response = described_class.new(
+      request,
+      raw,
+      -> { calls += 1; :fresh_parse },
+      body: '{"old":true}',
+      parsed_response: parsed
+    )
+
+    expect(response.parsed_response).to equal(parsed)
+    expect(response.parsed_response).to equal(parsed)
+    expect(calls).to eq(0)
+  end
 end

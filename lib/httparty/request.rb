@@ -158,6 +158,10 @@ module HTTParty
       options[:parser]
     end
 
+    def cache
+      options[:cache]
+    end
+
     def connection_adapter
       options[:connection_adapter]
     end
@@ -165,6 +169,8 @@ module HTTParty
     def perform(&block)
       validate
       setup_raw_request
+      @streaming_block_given = !block.nil?
+      apply_cache_headers unless redirect
       chunked_body = nil
       current_http = http
 
@@ -204,7 +210,11 @@ module HTTParty
     end
 
     def _dump(_level)
-      opts = options.reject { |key, value| value.is_a?(Proc) || %i[logger debug_output verify_callback].include?(key) }
+      # The cache holds parsed objects and may reference requests with proc
+      # parsers, so it is runtime state rather than something to marshal.
+      opts = options.reject do |key, value|
+        value.is_a?(Proc) || %i[logger debug_output verify_callback cache].include?(key)
+      end
       Marshal.dump([http_method, path, opts, last_response, @last_uri, @raw_request])
     end
 
@@ -327,6 +337,9 @@ module HTTParty
       if response_redirects?
         handle_redirection(&block)
       else
+        entry = not_modified? ? cached_entry : nil
+        return handle_not_modified(entry) if entry
+
         raw_body ||= last_response.body
 
         body = decompress(raw_body, last_response['content-encoding']) unless raw_body.nil?
@@ -340,8 +353,25 @@ module HTTParty
           end
         end
 
-        Response.new(self, last_response, lambda { parse_response(body) }, body: raw_body)
+        response = Response.new(self, last_response, lambda { parse_response(body) }, body: raw_body)
+        cache_response(response)
+        response
       end
+    end
+
+    # A 304 means the server confirmed the cached representation is still
+    # current. The cache entry holds the original body together with the
+    # object parsed for the original request, so neither is downloaded or
+    # parsed again, and an empty 304 body can never overwrite stored content.
+    def handle_not_modified(entry)
+      cache.revalidate(uri, last_response)
+      Response.new(
+        self,
+        entry.response.response,
+        -> { entry.parsed_response },
+        body: entry.body,
+        parsed_response: entry.parsed_response
+      )
     end
 
     def handle_redirection(&block)
@@ -422,6 +452,48 @@ module HTTParty
 
     def parse_response(body)
       parser.call(body, format)
+    end
+
+    # Only plain GETs participate: conditional requests are defined for GET,
+    # and streamed bodies are handed to the caller chunk by chunk instead of
+    # being retained. Each HTTParty class/partner configures its own cache, so
+    # entries (and the parser/format that produced them) are never shared.
+    def cacheable?
+      cached? && http_method == Net::HTTP::Get && !@streaming_block_given
+    end
+
+    def cached?
+      !cache.nil?
+    end
+
+    def not_modified?
+      last_response.is_a?(Net::HTTPNotModified)
+    end
+
+    def cached_entry
+      return unless cacheable?
+
+      cache[uri]
+    end
+
+    def apply_cache_headers
+      return unless cacheable?
+
+      cache.apply_conditional_headers(@raw_request, uri)
+    end
+
+    def cache_response(response)
+      return unless cacheable?
+      # Cache only successful representations that carry a validator, so a
+      # later request can actually revalidate them.
+      return unless response.code.between?(200, 299)
+      return if cache[uri].nil? && missing_validators?(response)
+
+      cache.store(self, response)
+    end
+
+    def missing_validators?(response)
+      response.response['etag'].nil? && response.response['last-modified'].nil?
     end
 
     # Some Web Application Firewalls reject incoming GET requests that have a body

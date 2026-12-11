@@ -15,6 +15,7 @@ require 'httparty/response_fragment'
 require 'httparty/decompressor'
 require 'httparty/text_encoder'
 require 'httparty/headers_processor'
+require 'httparty/cache'
 
 # @see HTTParty::ClassMethods
 module HTTParty
@@ -48,6 +49,7 @@ module HTTParty
   # [:+body_stream+:] Allow streaming to a REST server to specify a body_stream.
   # [:+stream_body+:] When downloading with a block, avoids accumulating the response in memory. When uploading files, streams the request body to reduce memory usage (opt-in).
   # [:+multipart+:] Force content-type to be multipart
+  # [:+cache+:] An HTTParty::Cache instance. GET responses with an ETag or Last-Modified validator are stored and revalidated with conditional requests; 304 answers reuse the stored body and parsed object.
   #
   # There are also another set of options with names corresponding to various class methods. The methods in question are those that let you set a class-wide default, and the options override the defaults on a request-by-request basis. Those options are:
   # * :+base_uri+: see HTTParty::ClassMethods.base_uri.
@@ -567,6 +569,28 @@ module HTTParty
         default_options[:connection_adapter] = custom_adapter
         default_options[:connection_adapter_options] = options
       end
+    end
+
+    # Enables HTTP conditional-request caching for GET requests.
+    #
+    # Successful responses carrying an ETag or Last-Modified validator are
+    # stored together with their parsed body. Following requests send
+    # If-None-Match/If-Modified-Since headers, and when the server answers
+    # 304 Not Modified the stored body and its parsed object are reused: the
+    # body is not downloaded or parsed again, and the empty 304 body never
+    # replaces the stored content. Each class keeps its own cache, so partners
+    # never share entries or parsing results.
+    #
+    # @example
+    #   class PartnerApi
+    #     include HTTParty
+    #     base_uri 'https://partner.example.com'
+    #     cache HTTParty::Cache.new
+    #   end
+    #
+    # @see HTTParty::Cache
+    def cache(cache = nil)
+      default_options[:cache] = cache
     end
 
     # Allows making a get request to a url.
