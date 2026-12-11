@@ -149,6 +149,37 @@ This tells clockwork to fetch all `ClockworkDatabaseEvent` instances from the da
 
 When one of the events is ready to be run (based on it's `frequency`, and possible `at`, `if?`, `ignored attributes`, and `tz` methods), clockwork arranges for the block passed to `sync_database_events` to be run. The above example shows how you could use either DelayedJob or Sidekiq to kick off a worker job. This approach is good because the ideal is to use clockwork as a simple scheduler, and avoid making it carry out any long-running tasks.
 
+### Reconciliation and trigger records
+
+Each sync compares the current database rows with the previously registered event groups:
+
+- Unchanged rows do not touch the Clockwork event list.
+- Changes only to business content (for example `name`, a description, or task parameters passed to the block) update the live event's job and stored attributes in place. The event keeps its schedule state, so changing a description after the scheduled minute does not reset the event and replay that minute.
+- Changes to scheduling values such as `frequency`, `at`, or `tz` replace that model's event group. The previous event's `last` time is carried to the matching new event, and a malformed replacement is validated before the old group is removed.
+- Rows missing from the database are unregistered. A failed `model_class.all` call raises before reconciliation state is changed, so the previous generation remains active until the database is reachable again.
+
+Every database trigger is recorded in a `Clockwork::DatabaseEvents::TaskLedger` owned by the `EventStore`. Each `TaskRecord` stores the trigger id, model id/name, scheduled time, start/finish time, status, error, thread id, and a deep-copied snapshot of the model attributes used when that execution started. This allows an already-running job to be reconciled with its original input after the database row or live event changes. The ledger also remembers wall-clock occurrence keys for `:at` schedules, preventing a replaced group from running the same scheduled occurrence twice.
+
+`sync_database_events` returns the `EventStore`, and an existing ledger can be supplied with `ledger:` if the application wants to retain and query it:
+
+```ruby
+ledger = Clockwork::DatabaseEvents::TaskLedger.new
+
+Clockwork::DatabaseEvents::Synchronizer.setup(
+  model: ClockworkDatabaseEvent,
+  every: 1.minute,
+  ledger: ledger
+) do |model_instance, scheduled_at|
+  # Enqueue or run the current business work.
+end
+
+ledger.records          # All trigger records, including running/failed ones
+ledger.for_model(1)     # Records for one database row id
+ledger.running          # Currently executing trigger records
+ledger.succeeded        # Completed triggers
+ledger.failed           # Triggers whose block raised
+```
+
 ### Your Model Classes
 
 `ActiveRecord` models are a perfect candidate for the model class. Having said that, the only requirements are:

@@ -1,3 +1,10 @@
+## Unreleased
+
+* Make database-event reconciliation incremental: description/parameter-only changes update live events in place without reregistering them.
+* Replace schedule-changing database event groups after validating the new `:at` configuration, and carry forward the previous event's last-run state.
+* Add `Clockwork::DatabaseEvents::TaskLedger` and `TaskRecord` for per-trigger records, original input snapshots, completion/error state, and wall-clock occurrence deduplication.
+* Skip event generations removed by a database sync while the same manager tick is iterating its selection snapshot.
+
 ## 4.0.1 ##
 
 * Update ACTIVE_SUPPORT_VERSION default to 8.1 (81b6cd2)

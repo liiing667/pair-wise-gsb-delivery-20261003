@@ -1,7 +1,10 @@
-require_relative 'database_events/event'
-require_relative 'database_events/synchronizer'
+require_relative 'database_events/task_record'
+require_relative 'database_events/task_ledger'
+require_relative 'database_events/event_collection'
 require_relative 'database_events/event_store'
+require_relative 'database_events/event'
 require_relative 'database_events/manager'
+require_relative 'database_events/synchronizer'
 
 # TERMINOLOGY
 #

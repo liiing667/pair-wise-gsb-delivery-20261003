@@ -132,7 +132,12 @@ module Clockwork
       if (fire_callbacks(:before_tick))
         events = events_to_run(t)
         events.each do |event|
-          if (fire_callbacks(:before_run, event, t))
+          # A database sync can replace an event group while this tick's
+          # selection snapshot is being iterated.  Do not run the removed
+          # generation after its replacement has been registered.
+          next unless @events.include?(event)
+
+          if fire_callbacks(:before_run, event, t)
             event.run(t)
             fire_callbacks(:after_run, event, t)
           end

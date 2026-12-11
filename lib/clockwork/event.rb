@@ -1,6 +1,11 @@
 module Clockwork
   class Event
     attr_accessor :job, :last
+    attr_accessor :at, :database_event_store
+
+    def self.current
+      Thread.current[:clockwork_current_event]
+    end
 
     def initialize(manager, period, job, block, options={})
       validate_if_option(options[:if])
@@ -34,18 +39,20 @@ module Clockwork
 
     def run(t)
       @manager.log "Triggering '#{self}'"
-      @last = convert_timezone(t)
+      scheduled_at = convert_timezone(t)
+      execution_job = @job
+      @last = scheduled_at
       if thread?
         if @manager.thread_available?
-          t = Thread.new do
-            execute
+          thread = Thread.new do
+            execute(execution_job, scheduled_at)
           end
-          t['creator'] = @manager
+          thread['creator'] = @manager
         else
           @manager.log_error "Threads exhausted; skipping #{self}"
         end
       else
-        execute
+        execute(execution_job, scheduled_at)
       end
     end
 
@@ -54,16 +61,19 @@ module Clockwork
     end
 
     private
-    def execute
+    def execute(job = @job, scheduled_at = @last)
       start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       error = nil
+      previous_current_event = Thread.current[:clockwork_current_event]
+      Thread.current[:clockwork_current_event] = self
 
-      @block.call(@job, @last)
+      @block.call(job, scheduled_at)
     rescue => e
       error = e
       @manager.log_error e
       @manager.handle_error e
     ensure
+      Thread.current[:clockwork_current_event] = previous_current_event
       finish = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       duration = ((finish - start) * 1000).round # milliseconds
 
