@@ -19,6 +19,9 @@ Main Interface
 .. autofunction:: cancel_job
 .. autofunction:: next_run
 .. autofunction:: idle_seconds
+.. autofunction:: get_registrations
+.. autofunction:: scheduler_metrics
+.. autofunction:: owner_repr
 
 
 Classes
@@ -37,3 +40,4 @@ Exceptions
 ----------
 
 .. autoexception:: schedule.CancelJob
+.. autoexception:: schedule.SchedulerClosedError

@@ -1597,3 +1597,318 @@ class SchedulerTests(TestCase):
         scheduler.every()
         scheduler.every(10).seconds
         scheduler.run_pending()
+
+
+class Warehouse:
+    """Stand-in for the per-warehouse service object described in the bug
+    report: two instances expose a same-named bound method."""
+
+    def __init__(self, name):
+        self.name = name
+        self.calls = 0
+
+    def sync(self):
+        self.calls += 1
+
+
+def standalone_job():
+    pass
+
+
+class OwnerAndLifecycleTests(TestCase):
+    def setUp(self):
+        schedule.clear()
+
+    def test_bound_method_reads_have_stable_identity(self):
+        # Reading a bound method twice produces distinct wrapper objects...
+        w = Warehouse("A")
+        assert w.sync is not w.sync
+        # ...but they resolve to the same owner label and registration key.
+        assert schedule.owner_repr(w.sync) == schedule.owner_repr(w.sync)
+
+        sched = schedule.Scheduler(name="wh")
+        job1 = sched.every().second.do(w.sync, owner=w.sync)
+        # Re-register through a freshly read bound method wrapper.
+        job2 = sched.every().second.do(w.sync, owner=w.sync)
+        assert job2 is job1
+        assert len(sched.jobs) == 1
+
+    def test_repeated_registration_with_owner_adds_no_extra_plan(self):
+        sched = schedule.Scheduler(name="wh")
+        w = Warehouse("A")
+
+        first = sched.every().second.do(w.sync, owner=w.sync)
+        # Operations "viewed the bound method" several times: every repeated
+        # registration must return the same active plan.
+        for _ in range(5):
+            again = sched.every().second.do(w.sync, owner=w.sync)
+            assert again is first
+        assert len(sched.jobs) == 1
+        assert sched.metrics["active"] == 1
+
+    def test_reset_after_failure_keeps_active_plan_count_flat(self):
+        sched = schedule.Scheduler(name="wh")
+        w = Warehouse("A")
+
+        job = sched.every().second.do(w.sync, owner=w.sync)
+        replacement = sched.every().second.do(w.sync, owner=w.sync, replace=True)
+        assert replacement is not job
+        assert len(sched.jobs) == 1
+        # The old plan was invalidated and cannot be picked up.
+        assert job.is_stale
+        assert replacement.active
+
+    def test_stopping_one_object_does_not_touch_the_other_schedule(self):
+        sched_a = schedule.Scheduler(name="A")
+        sched_b = schedule.Scheduler(name="B")
+        wa = Warehouse("A")
+        wb = Warehouse("B")
+
+        job_a = sched_a.every().second.do(wa.sync, owner=wa.sync)
+        job_b = sched_b.every().second.do(wb.sync, owner=wb.sync)
+
+        # First object goes through a clean stop.
+        sched_a.close()
+
+        assert job_a.is_stale
+        assert sched_a.closed
+        assert sched_a.jobs == []
+        # The second object's next task is untouched.
+        assert job_b.active
+        assert job_b.next_run is not None
+        assert sched_b.metrics["active"] == 1
+
+        # A closed scheduler refuses new registrations instead of silently
+        # resurrecting a plan.
+        with self.assertRaises(schedule.SchedulerClosedError):
+            sched_a.every().second.do(wa.sync, owner=wa.sync)
+
+    def test_stale_job_from_old_round_is_never_picked_up(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        with mock_datetime(2030, 1, 1, 0, 0):
+            old_job = sched.every().second.do(w.sync, owner=w.sync)
+            old_generation = sched.generation
+
+            # Full reset (failure recovery): the old job reference survives
+            # in the caller's hands but belongs to a dead round.
+            sched.clear()
+            assert sched.generation == old_generation + 1
+            assert old_job.is_stale
+            assert old_job.should_run is False
+            assert old_job.status == "stale"
+
+            sched.run_pending()
+            assert w.calls == 0
+
+            # A new round can register and run normally.
+            sched.every().second.do(w.sync, owner=w.sync)
+        with mock_datetime(2030, 1, 1, 0, 1):
+            sched.run_pending()
+            assert w.calls == 1
+
+    def test_request_can_inspect_owner_and_current_registration(self):
+        sched = schedule.Scheduler(name="wh")
+        wa = Warehouse("A")
+        wb = Warehouse("B")
+        sched.every().second.do(wa.sync, owner=wa.sync)
+        sched.every().second.do(wb.sync, owner=wb.sync)
+
+        infos = sched.get_registrations()
+        assert len(infos) == 2
+        labels = {info["owner"] for info in infos}
+        assert labels == {
+            schedule.owner_repr(wa.sync),
+            schedule.owner_repr(wb.sync),
+        }
+        for info in infos:
+            assert info["name"] == "Warehouse.sync"
+            assert info["status"] in {"pending", "scheduled", "due"}
+            assert info["owner_alive"] is True
+            assert info["next_run"] is not None
+            assert info["registration_key"] is not None
+
+    def test_status_transitions_pending_scheduled_due_stale(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        job = sched.every().hour.do(w.sync, owner=w.sync)
+        assert job.status == "pending"
+
+        with mock_datetime(2030, 1, 1, 0, 0):
+            job.run()
+        assert job.last_run is not None
+        assert job.status == "scheduled"
+
+        with mock_datetime(2031, 1, 1, 0, 0):
+            assert job.should_run
+            assert job.status == "due"
+
+        sched.clear()
+        assert job.status == "stale"
+
+    def test_metrics_distinguish_same_named_objects_and_schedulers(self):
+        sched_a = schedule.Scheduler(name="A")
+        sched_b = schedule.Scheduler(name="B")
+        wa = Warehouse("A")
+        wb = Warehouse("B")
+
+        sched_a.every().second.do(wa.sync, owner=wa.sync)
+        sched_a.every().minute.do(wa.sync, owner=wa.sync)
+        sched_b.every().second.do(wb.sync, owner=wb.sync)
+
+        metrics_a = sched_a.metrics
+        metrics_b = sched_b.metrics
+        assert metrics_a["active"] == 2
+        assert metrics_b["active"] == 1
+        assert list(metrics_a["owners"].values()) == [2]
+        assert list(metrics_b["owners"].values()) == [1]
+        # Same method name, different owner labels.
+        owner_a = next(iter(metrics_a["owners"]))
+        owner_b = next(iter(metrics_b["owners"]))
+        assert owner_a != owner_b
+        assert owner_a.startswith("Warehouse#")
+
+    def test_dead_owner_is_pruned_and_consumes_no_scan_budget(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        job = sched.every().second.do(w.sync, owner=w.sync)
+        assert job.owner_is_weak
+        # The owner resolves back to the live instance.
+        assert job.owner is w
+
+        # Simulate a rolling restart where the retired instance is dropped.
+        del w
+        assert job.owner is None
+        assert job.is_stale
+
+        # run_pending must prune it without executing anything.
+        with mock_datetime(2030, 1, 1, 0, 0):
+            sched.run_pending()
+        assert sched.jobs == []
+        assert sched.metrics["active"] == 0
+        assert sched.metrics["stale"] == 0
+
+    def test_cancelled_job_is_marked_stale(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        job = sched.every().second.do(w.sync, owner=w.sync)
+        sched.cancel_job(job)
+        assert job.is_stale
+        assert job.generation == -1
+        with mock_datetime(2030, 1, 1, 0, 0):
+            sched.run_pending()
+        assert w.calls == 0
+
+    def test_clear_by_tag_invalidates_only_tagged_jobs(self):
+        sched = schedule.Scheduler()
+        wa = Warehouse("A")
+        wb = Warehouse("B")
+        job_a = sched.every().second.do(wa.sync, owner=wa.sync).tag("a")
+        job_b = sched.every().second.do(wb.sync, owner=wb.sync).tag("b")
+        sched.clear("a")
+        assert job_a.is_stale
+        assert job_b.active
+        assert len(sched.jobs) == 1
+
+    def test_legacy_registration_without_owner_keeps_legacy_behavior(self):
+        # Existing callers that don't pass an owner still get plain
+        # append-on-every-do semantics.
+        sched = schedule.Scheduler()
+        sched.every().second.do(standalone_job)
+        sched.every().second.do(standalone_job)
+        assert len(sched.jobs) == 2
+
+    def test_default_scheduler_module_level_introspection(self):
+        w = Warehouse("A")
+        schedule.every().second.do(w.sync, owner=w.sync)
+        infos = schedule.get_registrations()
+        assert len(infos) == 1
+        assert infos[0]["owner"] == schedule.owner_repr(w.sync)
+        assert schedule.scheduler_metrics()["active"] == 1
+
+    def test_two_objects_same_method_name_run_independently(self):
+        sched = schedule.Scheduler()
+        wa = Warehouse("A")
+        wb = Warehouse("B")
+        with mock_datetime(2030, 1, 1, 0, 0):
+            sched.every().second.do(wa.sync, owner=wa.sync)
+            sched.every().second.do(wb.sync, owner=wb.sync)
+            assert len(sched.jobs) == 2
+        with mock_datetime(2030, 1, 1, 0, 1):
+            sched.run_pending()
+            assert wa.calls == 1
+            assert wb.calls == 1
+
+
+class OwnerEdgeCaseTests(TestCase):
+    def setUp(self):
+        schedule.clear()
+
+    def test_different_arguments_are_different_plans(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        sched.every().second.do(w.sync, "x", owner=w.sync)
+        sched.every().second.do(w.sync, "y", owner=w.sync)
+        assert len(sched.jobs) == 2
+        # Same arguments repeat idempotently.
+        again = sched.every().second.do(w.sync, "x", owner=w.sync)
+        assert len(sched.jobs) == 2
+        assert again is sched.jobs[0]
+
+    def test_kwargs_participate_in_identity(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        j1 = sched.every().second.do(w.sync, owner=w.sync, k=1)
+        j2 = sched.every().second.do(w.sync, owner=w.sync, k=1)
+        j3 = sched.every().second.do(w.sync, owner=w.sync, k=2)
+        assert j1 is j2
+        assert j3 is not j1
+        assert len(sched.jobs) == 2
+
+    def test_non_weak_referenceable_owner_falls_back_strongly(self):
+        # An int cannot be weakly referenced; registration still works and
+        # the owner label remains stable.
+        sched = schedule.Scheduler()
+        job = sched.every().second.do(standalone_job, owner=42)
+        assert job.owner_is_weak is False
+        assert job.owner == 42
+        assert job.active
+        assert sched.metrics["active"] == 1
+
+    def test_pruned_owner_does_not_inflate_metrics_after_restart(self):
+        sched = schedule.Scheduler()
+        for i in range(10):
+            w = Warehouse(str(i))
+            sched.every().second.do(w.sync, owner=w.sync)
+            del w  # each "instance" exits immediately
+        assert sched.metrics["active"] == 0
+        assert sched.jobs == []
+        # A fresh instance on the same scheduler gets a clean scan.
+        survivor = Warehouse("survivor")
+        sched.every().second.do(survivor.sync, owner=survivor.sync)
+        assert sched.metrics["active"] == 1
+        assert sched.metrics["stale"] == 0
+
+    def test_replace_repeatedly_keeps_single_plan_and_bumps_generation(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        current = sched.every().second.do(w.sync, owner=w.sync)
+        for _ in range(5):
+            nxt = sched.every().second.do(w.sync, owner=w.sync, replace=True)
+            assert nxt is not current
+            assert current.is_stale
+            current = nxt
+        assert len(sched.jobs) == 1
+        assert sched.metrics["active"] == 1
+
+    def test_run_pending_skips_due_stale_job(self):
+        sched = schedule.Scheduler()
+        w = Warehouse("A")
+        with mock_datetime(2030, 1, 1, 0, 0):
+            job = sched.every().second.do(w.sync, owner=w.sync)
+        # Stop the round before the job becomes due.
+        sched.clear()
+        with mock_datetime(2031, 1, 1, 0, 0):
+            assert job.should_run is False
+            sched.run_pending()
+        assert w.calls == 0

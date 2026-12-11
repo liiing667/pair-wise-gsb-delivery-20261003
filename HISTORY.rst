@@ -3,6 +3,22 @@
 History
 -------
 
+Unreleased
+++++++++++
+
+- Jobs can declare an ``owner`` (object or bound method) in ``Job.do()``.
+  Owners are tracked with weak references, repeated registrations of the
+  same owner/callable/arguments/schedule are idempotent, and
+  ``do(..., replace=True)`` resets a plan without growing the active count.
+- Schedulers gained a ``generation`` counter and a ``close()`` lifecycle.
+  Jobs from stopped rounds and closed schedulers are stale and can never be
+  picked up again; stale and dead-owner jobs are pruned before every
+  scheduling scan so retired instances no longer consume scan budget.
+- Added ``Job.name``, ``Job.owner``, ``Job.status`` (``pending`` /
+  ``scheduled`` / ``due`` / ``stale``), ``Job.registration_key`` and
+  ``Scheduler.get_registrations()`` / ``Scheduler.metrics`` so operational
+  requests can match every plan to its owner and current registration.
+
 1.2.2 (2024-05-25)
 ++++++++++++++++++
 

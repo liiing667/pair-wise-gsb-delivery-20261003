@@ -45,6 +45,7 @@ import logging
 import random
 import re
 import time
+import weakref
 from typing import Set, List, Optional, Callable, Union
 
 logger = logging.getLogger("schedule")
@@ -68,12 +69,97 @@ class IntervalError(ScheduleValueError):
     pass
 
 
+class _WeakBoundCall:
+    """
+    Callable wrapper that invokes a bound method through a
+    :class:`weakref.WeakMethod`.
+
+    A plain ``functools.partial(obj.method)`` keeps a strong reference to
+    ``obj``, so a retired instance could never leave the scheduler. This
+    wrapper holds only a weak reference; once the instance is gone the call
+    resolves to ``None`` and the job is pruned instead of executed.
+    """
+
+    def __init__(self, bound_method, name: str):
+        self._method_ref = weakref.WeakMethod(bound_method)
+        self.__name__ = name
+        self._instance_id = id(bound_method.__self__)
+
+    def __call__(self, *args, **kwargs):
+        method = self._method_ref()
+        if method is None:
+            return None
+        return method(*args, **kwargs)
+
+    @property
+    def _instance(self):
+        method = self._method_ref()
+        return None if method is None else method.__self__
+
+
 class CancelJob:
     """
     Can be returned from a job to unschedule itself.
     """
 
     pass
+
+
+class SchedulerClosedError(ScheduleError):
+    """Raised when a closed (shut down) scheduler is asked to register jobs."""
+
+    pass
+
+
+def _make_owner_ref(owner: object):
+    """
+    Build a zero-argument callable that resolves to *owner* while it is alive
+    and to ``None`` once it has been garbage collected.
+
+    The owner is referenced through a :class:`weakref.ref` (resolving a
+    bound method down to its instance first) so the scheduler never keeps
+    the owning object alive merely because a job was registered. Objects
+    that cannot be weakly referenced (e.g. some built-in types) fall back
+    to a strong reference, in which case ``weak`` is False.
+
+    :return: A ``(ref, weak, label)`` tuple.
+    """
+    if owner is None:
+        return (lambda: None), False, None
+
+    label = owner_repr(owner)
+
+    # When the registered callable itself is a bound method, callers can
+    # simply pass it as `owner`; track the underlying instance instead of
+    # the short-lived method wrapper. A freshly created bound method only
+    # lives for the duration of the call, so resolving to the instance also
+    # gives repeated reads of ``obj.method`` a stable identity.
+    if hasattr(owner, "__self__") and hasattr(owner, "__func__"):
+        owner = owner.__self__
+
+    try:
+        return weakref.ref(owner), True, label
+    except TypeError:
+        # Not weak-referenceable: keep a strong reference as a last resort.
+        return (lambda owner=owner: owner), False, label
+
+
+def owner_repr(owner: object) -> str:
+    """
+    Stable, human-readable label for an owner object.
+
+    Two bound methods created from the same instance produce the same label
+    even though they are distinct wrapper objects. The method name remains
+    visible through :attr:`Job.name` and the registration key's callable
+    identity.
+    """
+    if owner is None:
+        return ""
+
+    if hasattr(owner, "__self__") and hasattr(owner, "__func__"):
+        owner = owner.__self__
+
+    return "{}#{}".format(type(owner).__name__, id(owner))
 
 
 class Scheduler:
@@ -83,8 +169,48 @@ class Scheduler:
     handle their execution.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, name: Optional[str] = None) -> None:
+        #: Optional label used when several schedulers run side by side,
+        #: e.g. one scheduler per warehouse object.
+        self.name: Optional[str] = name
         self.jobs: List[Job] = []
+        #: Monotonic counter bumped whenever all current registrations are
+        #: invalidated (``clear`` or ``close``). Jobs carrying an older
+        #: generation are stale and can never be picked up again.
+        self.generation: int = 0
+        #: Once closed the scheduler rejects new registrations and stops
+        #: running any remaining jobs.
+        self.closed: bool = False
+
+    def _ensure_open(self) -> None:
+        if self.closed:
+            raise SchedulerClosedError(
+                "Scheduler {} is closed and does not accept new jobs".format(
+                    repr(self.name)
+                )
+            )
+
+    def _prune_stale_jobs(self) -> None:
+        """
+        Remove jobs that can never run again: jobs from an older generation,
+        jobs registered with a scheduler that was closed, or jobs whose
+        owner object has gone away (rolling restart / garbage collection).
+        """
+        self.jobs[:] = (job for job in self.jobs if job.active)
+
+    def registration_key(self, job: "Job", owner: object) -> tuple:
+        """
+        Identity of a registration.
+
+        Two registrations belong to the same plan when they share the same
+        owner, callable, arguments and schedule configuration. Reading a
+        bound method twice returns a fresh wrapper object each time, but its
+        underlying instance and function are identical, so the key remains
+        stable across reads. Different methods of the same owner, different
+        arguments or a different interval/unit are different plans and
+        coexist.
+        """
+        return job.compute_registration_key(owner_repr(owner))
 
     def run_pending(self) -> None:
         """
@@ -96,6 +222,9 @@ class Scheduler:
         in one hour increments then your job won't be run 60 times in
         between but only once.
         """
+        # Drop dead/stale entries first so retired instances never consume
+        # any of the scheduling scan budget.
+        self._prune_stale_jobs()
         runnable_jobs = (job for job in self.jobs if job.should_run)
         for job in sorted(runnable_jobs):
             self._run_job(job)
@@ -115,7 +244,10 @@ class Scheduler:
             len(self.jobs),
             delay_seconds,
         )
+        self._prune_stale_jobs()
         for job in self.jobs[:]:
+            if not job.active:
+                continue
             self._run_job(job)
             time.sleep(delay_seconds)
 
@@ -132,6 +264,15 @@ class Scheduler:
         else:
             return [job for job in self.jobs if tag in job.tags]
 
+    def get_active_jobs(self, tag: Optional[Hashable] = None) -> List["Job"]:
+        """
+        Like :meth:`get_jobs`, but only returns jobs that are still eligible
+        to run (current generation, live owner, scheduler not closed).
+        Stale entries are pruned as a side effect.
+        """
+        self._prune_stale_jobs()
+        return [job for job in self.get_jobs(tag) if job.active]
+
     def clear(self, tag: Optional[Hashable] = None) -> None:
         """
         Deletes scheduled jobs marked with the given tag, or all jobs
@@ -143,9 +284,31 @@ class Scheduler:
         if tag is None:
             logger.debug("Deleting *all* jobs")
             del self.jobs[:]
+            # Invalidate any job object that was ever handed out so an old
+            # reference cannot be rescheduled or executed after the reset.
+            self.generation += 1
         else:
             logger.debug('Deleting all jobs tagged "%s"', tag)
+            for job in self.jobs:
+                if tag in job.tags:
+                    # Detach and invalidate the removed registrations.
+                    job.generation = -1
             self.jobs[:] = (job for job in self.jobs if tag not in job.tags)
+
+    def close(self) -> None:
+        """
+        Shut the scheduler down.
+
+        All currently registered jobs are removed and invalidated, and any
+        further attempt to register a job on this scheduler raises
+        :class:`SchedulerClosedError`. Use this when the owning object exits
+        during a rolling restart so its old plans neither run nor occupy scan
+        budget on subsequent :meth:`run_pending` calls.
+        """
+        logger.debug('Closing scheduler "%s"', self.name)
+        del self.jobs[:]
+        self.generation += 1
+        self.closed = True
 
     def cancel_job(self, job: "Job") -> None:
         """
@@ -156,6 +319,8 @@ class Scheduler:
         try:
             logger.debug('Cancelling job "%s"', str(job))
             self.jobs.remove(job)
+            # Mark the detached job stale so the same object can never run again.
+            job.generation = -1
         except ValueError:
             logger.debug('Cancelling not-scheduled job "%s"', str(job))
 
@@ -166,10 +331,63 @@ class Scheduler:
         :param interval: A quantity of a certain time unit
         :return: An unconfigured :class:`Job <Job>`
         """
+        self._ensure_open()
         job = Job(interval, self)
         return job
 
+    def register_job(
+        self,
+        job: "Job",
+        owner: object = None,
+        replace: bool = False,
+    ) -> "Job":
+        """
+        Register a fully configured job with this scheduler.
+
+        :param job: The configured :class:`Job` to register.
+        :param owner: Object (or bound method) that owns this plan. It is
+            referenced weakly whenever possible so a retired instance does
+            not linger in the scheduler.
+        :param replace: When ``True`` an existing plan with the same
+            :meth:`registration_key` is cancelled and replaced. When
+            ``False`` (the default) a repeated registration is idempotent:
+            the already registered job is returned and no extra active plan
+            is created.
+        :return: The job that holds the active registration.
+        """
+        self._ensure_open()
+
+        owner_ref, weak, owner_label = _make_owner_ref(owner)
+        job.owner_ref = owner_ref
+        job.owner_is_weak = weak
+        job.owner_label = owner_label
+        job.generation = self.generation
+
+        if owner is not None:
+            owner_for_key = owner_ref()
+            key = self.registration_key(job, owner_for_key)
+            for existing in self.jobs:
+                if existing.registration_key == key:
+                    if replace:
+                        logger.debug('Replacing registered job "%s"', existing)
+                        self.cancel_job(existing)
+                        break
+                    logger.debug(
+                        'Registration for "%s" already exists, '
+                        "keeping the existing active plan",
+                        key,
+                    )
+                    return existing
+
+        self.jobs.append(job)
+        return job
+
     def _run_job(self, job: "Job") -> None:
+        if not job.active:
+            # Last line of defence: never execute a plan from a retired
+            # generation or one whose owner has disappeared.
+            self._prune_stale_jobs()
+            return
         ret = job.run()
         if isinstance(ret, CancelJob) or ret is CancelJob:
             self.cancel_job(job)
@@ -185,6 +403,7 @@ class Scheduler:
         :return: A :class:`~datetime.datetime` object
                  or None if no jobs scheduled
         """
+        self._prune_stale_jobs()
         if not self.jobs:
             return None
         jobs_filtered = self.get_jobs(tag)
@@ -204,6 +423,46 @@ class Scheduler:
         if not self.next_run:
             return None
         return (self.next_run - datetime.datetime.now()).total_seconds()
+
+    def get_registrations(self, tag: Optional[Hashable] = None) -> List[dict]:
+        """
+        Snapshot of every plan currently held by this scheduler.
+
+        Each entry records the owning object, the registration identity, the
+        job name and its current status, so an operational request can match
+        monitoring output (which only sees method names) to the concrete
+        plans that already ran, are still queued or belong to an instance
+        that is shutting down.
+        """
+        self._prune_stale_jobs()
+        return [job.registration_info() for job in self.get_jobs(tag)]
+
+    @property
+    def metrics(self) -> dict:
+        """
+        Counters suitable for terminal/monitoring output.
+
+        ``active`` counts plans that can still be picked up; ``stale`` counts
+        retired plans still referenced somewhere; ``owners`` groups the
+        active counts per owner label so two same-named objects (and their
+        separate schedules) can be told apart.
+        """
+        self._prune_stale_jobs()
+        active = [job for job in self.jobs if job.active]
+        owners: dict = {}
+        for job in active:
+            owners[job.owner_label or "<none>"] = (
+                owners.get(job.owner_label or "<none>", 0) + 1
+            )
+        return {
+            "scheduler": self.name,
+            "generation": self.generation,
+            "closed": self.closed,
+            "total": len(self.jobs),
+            "active": len(active),
+            "stale": len(self.jobs) - len(active),
+            "owners": owners,
+        }
 
 
 class Job:
@@ -254,12 +513,157 @@ class Job:
         self.tags: Set[Hashable] = set()  # unique set of tags for the job
         self.scheduler: Optional[Scheduler] = scheduler  # scheduler to register with
 
+        # Scheduler generation at the moment of registration. A job whose
+        # generation differs from its scheduler's belongs to a stopped round
+        # and must never be picked up again. -1 marks an explicitly cancelled
+        # job.
+        self.generation: int = -1
+
+        # Zero-argument callable resolving to the owning object while alive.
+        self.owner_ref: Optional[Callable[[], object]] = None
+        self.owner_is_weak: bool = False
+        self.owner_label: Optional[str] = None
+
     def __lt__(self, other) -> bool:
         """
         PeriodicJobs are sortable based on the scheduled time they
         run next.
         """
         return self.next_run < other.next_run
+
+    @property
+    def name(self) -> str:
+        """
+        Name of the wrapped callable. For a bound method this includes the
+        owning class so monitoring output can distinguish the same method
+        name on two different objects.
+        """
+        if self.job_func is None:
+            return "[None]"
+        func = self.job_func.func
+        if hasattr(func, "__self__") and hasattr(func, "__func__"):
+            return "{}.{}".format(
+                type(func.__self__).__name__,
+                func.__func__.__name__,
+            )
+        return getattr(func, "__name__", repr(func))
+
+    @property
+    def owner(self):
+        """The owning object, or ``None`` if it was never set or has died."""
+        if self.owner_ref is None:
+            return None
+        return self.owner_ref()
+
+    @property
+    def registration_key(self) -> Optional[tuple]:
+        """
+        Stable identity of this registration, or ``None`` for a job that is
+        not fully configured / registered.
+        """
+        if self.scheduler is None or self.job_func is None:
+            return None
+        return self.compute_registration_key(self.owner_label)
+
+    def compute_registration_key(self, owner_label: Optional[str]) -> tuple:
+        """
+        Build the stable identity tuple for this plan.
+
+        The callable identity tolerates bound-method wrapper churn (each
+        attribute access creates a new wrapper) by using the underlying
+        instance and function. The schedule configuration is part of the
+        key so the same method registered at two intervals yields two plans.
+        """
+        job_func = self.job_func.func
+        if isinstance(job_func, _WeakBoundCall):
+            method = job_func._method_ref()
+            if method is None:
+                callable_id = ("dead", job_func._instance_id, job_func.__name__)
+            else:
+                callable_id = (
+                    "bound",
+                    id(method.__self__),
+                    id(method.__func__),
+                )
+        elif hasattr(job_func, "__self__") and hasattr(job_func, "__func__"):
+            callable_id = (
+                "bound",
+                id(job_func.__self__),
+                id(job_func.__func__),
+            )
+        else:
+            callable_id = ("func", id(job_func))
+        return (
+            self.scheduler,
+            owner_label,
+            callable_id,
+            self.job_func.args,
+            tuple(sorted(self.job_func.keywords.items())),
+            self.interval,
+            self.unit,
+            self.latest,
+            None if self.at_time is None else self.at_time.isoformat(),
+            self.start_day,
+        )
+
+    @property
+    def is_stale(self) -> bool:
+        """
+        ``True`` once the job belongs to a stopped round (older generation,
+        explicit cancellation or a closed scheduler) or its owner object
+        has gone away. A stale job can never be picked up again.
+        """
+        if self.scheduler is None:
+            return True
+        if self.scheduler.closed:
+            return True
+        if self.generation != self.scheduler.generation:
+            return True
+        if self.owner_is_weak and self.owner is None:
+            return True
+        return False
+
+    @property
+    def active(self) -> bool:
+        """Inverse of :attr:`is_stale`."""
+        return not self.is_stale
+
+    @property
+    def status(self) -> str:
+        """
+        Current registration state:
+
+        * ``stale``     - retired round / dead owner, will never run again
+        * ``due``       - active and its next run time has been reached
+        * ``scheduled`` - active, already ran at least once and is queued
+        * ``pending``   - active, registered but has never run yet
+        """
+        if self.is_stale:
+            return "stale"
+        if self.should_run:
+            return "due"
+        if self.last_run is not None:
+            return "scheduled"
+        return "pending"
+
+    def registration_info(self) -> dict:
+        """
+        Serializable snapshot used by operational requests to match every
+        registered plan to its owner and current state.
+        """
+        return {
+            "name": self.name,
+            "owner": self.owner_label,
+            "owner_alive": self.owner is not None,
+            "registration_key": self.registration_key,
+            "status": self.status,
+            "generation": self.generation,
+            "interval": self.interval,
+            "unit": self.unit,
+            "last_run": self.last_run,
+            "next_run": self.next_run,
+            "tags": set(self.tags),
+        }
 
     def __str__(self) -> str:
         if hasattr(self.job_func, "__name__"):
@@ -641,7 +1045,14 @@ class Job:
             )
         return self
 
-    def do(self, job_func: Callable, *args, **kwargs):
+    def do(
+        self,
+        job_func: Callable,
+        *args,
+        owner: object = None,
+        replace: bool = False,
+        **kwargs,
+    ):
         """
         Specifies the job_func that should be called every time the
         job runs.
@@ -650,8 +1061,29 @@ class Job:
         the job runs.
 
         :param job_func: The function to be scheduled
+        :param owner: Optional owning object (or the bound method itself).
+            When provided, repeated registrations of the same owner /
+            callable / arguments combination do not create extra active
+            plans: the existing job is returned. The owner is referenced
+            weakly so retired instances drop out of the scheduler by
+            themselves.
+        :param replace: When ``True`` and an owner-based plan with the same
+            identity already exists, cancel it and register this job in its
+            place. Use this for the "reset after failure" case so the count
+            of active plans never grows.
         :return: The invoked job instance
         """
+        if owner is not None and hasattr(
+            job_func, "__self__"
+        ) and hasattr(job_func, "__func__"):
+            # Avoid the strong reference a partial would keep on the owner.
+            job_func = _WeakBoundCall(
+                job_func,
+                "{}.{}".format(
+                    type(job_func.__self__).__name__,
+                    job_func.__func__.__name__,
+                ),
+            )
         self.job_func = functools.partial(job_func, *args, **kwargs)
         functools.update_wrapper(self.job_func, job_func)
         self._schedule_next_run()
@@ -660,14 +1092,17 @@ class Job:
                 "Unable to a add job to schedule. "
                 "Job is not associated with an scheduler"
             )
-        self.scheduler.jobs.append(self)
-        return self
+        return self.scheduler.register_job(self, owner=owner, replace=replace)
 
     @property
     def should_run(self) -> bool:
         """
         :return: ``True`` if the job should be run now.
         """
+        if self.is_stale:
+            # A plan from a stopped round or a dead owner must never be
+            # picked up again, regardless of its next_run timestamp.
+            return False
         assert self.next_run is not None, "must run _schedule_next_run before"
         return datetime.datetime.now() >= self.next_run
 
@@ -683,6 +1118,10 @@ class Job:
                  deadline is reached.
 
         """
+        if self.is_stale:
+            logger.debug("Skipping stale job %s", self)
+            return CancelJob
+
         if self._is_overdue(datetime.datetime.now()):
             logger.debug("Cancelling job %s", self)
             return CancelJob
@@ -894,6 +1333,20 @@ def idle_seconds() -> Optional[float]:
     :data:`default scheduler instance <default_scheduler>`.
     """
     return default_scheduler.idle_seconds
+
+
+def get_registrations(tag: Optional[Hashable] = None) -> List[dict]:
+    """Calls :meth:`get_registrations <Scheduler.get_registrations>` on the
+    :data:`default scheduler instance <default_scheduler>`.
+    """
+    return default_scheduler.get_registrations(tag)
+
+
+def scheduler_metrics() -> dict:
+    """Calls :attr:`metrics <Scheduler.metrics>` on the
+    :data:`default scheduler instance <default_scheduler>`.
+    """
+    return default_scheduler.metrics
 
 
 def repeat(job, *args, **kwargs):
